@@ -1,45 +1,39 @@
-
 import os
 import re
 import time
 import asyncio
 from collections import defaultdict, deque
 
-from rubpy.bot import BotClient, filters
+from rubpy import BotClient
+from rubpy.bot import filters
 from botix_library import BotixDB
 
 
-# ---------------- CONFIG ----------------
+# =============== CONFIG ===============
 
 TOKEN = os.getenv("RUBIKA_TOKEN", "").strip()
 OWNER_ID = os.getenv("OWNER_ID", "").strip()
 
 if not TOKEN or not OWNER_ID:
-    raise RuntimeError(
-        "RUBIKA_TOKEN و OWNER_ID باید در GitHub Secrets تنظیم شوند."
-    )
+    raise RuntimeError("GitHub Secrets تنظیم نشده‌اند.")
 
-bot = BotClient(
-    token=TOKEN,
-    rate_limit=1.0,
-    timeout=25,
-    max_retries=3
-)
-
+bot = BotClient(TOKEN, rate_limit=1.0)
 db = BotixDB()
 
 states = {}
 message_times = defaultdict(deque)
-speaker_times = {}
-welcome_enabled = defaultdict(lambda: "off")
+speaker_times = defaultdict(float)
 
 URL_RE = re.compile(
     r"(https?://|www\.|rubika\.ir/|t\.me/)",
     re.IGNORECASE
 )
 
+
+# =============== MENUS ===============
+
 OWNER_MENU = """
-🛡 پنل مدیریت BOTIX GARD
+🛡 BOTIX GARD | پنل مالک
 
 🔘 روشن کردن
 🔴 خاموش کردن
@@ -65,23 +59,23 @@ OWNER_MENU = """
 📌 فهرست عضویت اجباری
 📌 حذف عضویت اجباری
 
-برای اجرای هر گزینه، متن آن را ارسال کن.
+برای اجرای گزینه‌ها، متن آن‌ها را ارسال کن.
 """
 
 USER_MENU = """
 🌟 به BOTIX GARD خوش آمدی.
 
 دستورات:
-/start شروع
-/help راهنما
-/id شناسه کاربری
-/active فعال‌سازی پس از عضویت
+/start
+/help
+/id
+/active
 
-ربات را به گروه اضافه کن و دسترسی‌های مدیریتی لازم را بده.
+ربات را به گروه اضافه کن و دسترسی‌های لازم را بده.
 """
 
 
-# ---------------- SECURITY ----------------
+# =============== SECURITY ===============
 
 def is_owner(uid):
     return str(uid) == OWNER_ID
@@ -107,15 +101,8 @@ async def delete_message(update):
         return False
 
 
-async def check_required_membership(uid):
-    """
-    عضویت را از طریق اطلاعات عضو در هر مقصد بررسی می‌کند.
-    اگر API خطا بدهد، دسترسی به‌صورت پیش‌فرض تأیید نمی‌شود.
-    """
+async def check_membership(uid):
     required = db.required_chats()
-
-    if not required:
-        return True
 
     for item in required:
         try:
@@ -124,15 +111,14 @@ async def check_required_membership(uid):
                 str(uid)
             )
 
-            status = str(
-                getattr(member, "status", "") or
-                (member.get("status", "") if isinstance(member, dict) else "")
-            ).lower()
-
-            if status in ("left", "kicked", "banned"):
+            if member is None:
                 return False
 
-            if not status and member is None:
+            status = str(
+                getattr(member, "status", "")
+            ).lower()
+
+            if any(x in status for x in ("left", "kicked", "banned")):
                 return False
 
         except Exception as exc:
@@ -142,7 +128,7 @@ async def check_required_membership(uid):
     return True
 
 
-# ---------------- OWNER PANEL ----------------
+# =============== OWNER PANEL ===============
 
 async def show_owner(update):
     users, groups = db.counts()
@@ -155,14 +141,14 @@ async def show_owner(update):
 
     await reply(
         update,
-        OWNER_MENU +
-        f"\n\nوضعیت: {status}"
-        f"\nکاربران: {users}"
-        f"\nگروه‌ها: {groups}"
+        OWNER_MENU
+        + f"\n\nوضعیت: {status}"
+        + f"\nکاربران: {users}"
+        + f"\nگروه‌ها: {groups}"
     )
 
 
-async def broadcast(text):
+async def broadcast(message):
     success = 0
     failed = 0
 
@@ -170,7 +156,7 @@ async def broadcast(text):
         try:
             await bot.send_message(
                 str(group["chat_id"]),
-                text
+                message
             )
             success += 1
         except Exception as exc:
@@ -182,9 +168,10 @@ async def broadcast(text):
     return success, failed
 
 
-# ---------------- PRIVATE HANDLER ----------------
+# =============== PRIVATE MESSAGES ===============
 
 async def handle_private(update):
+
     msg = update.new_message
 
     if not msg or not msg.text:
@@ -221,48 +208,50 @@ async def handle_private(update):
         return
 
     if text in ("/active", "فعال"):
-        if await check_required_membership(uid):
+        if await check_membership(uid):
             db.set("user_active_" + uid, "on")
-            await reply(update, "✅ عضویت شما تأیید شد و دسترسی فعال است.")
+            await reply(update, "✅ عضویت تأیید شد.")
         else:
             await reply(
                 update,
-                "❌ هنوز عضویت شما در تمام مقصدهای اجباری تأیید نشده است."
+                "❌ ابتدا در تمام مقصدهای اجباری عضو شو."
             )
         return
 
-    if text == "/admin":
-        if is_owner(uid):
-            await show_owner(update)
-        else:
-            await reply(update, "⛔ فقط مالک به این پنل دسترسی دارد.")
+    # فقط مالک و مدیران تأییدشده
+    if not is_manager(uid):
+        await reply(update, "⛔ دسترسی مدیریتی ندارید.")
         return
 
-    # حالت‌های دریافت اطلاعات از مالک
     state = states.get(uid)
 
+    # افزودن مدیر
     if state == "add_admin" and is_owner(uid):
         db.add_admin(text)
         states.pop(uid, None)
-        await reply(update, "✅ مدیر تأییدشده اضافه شد.")
+        await reply(update, "✅ مدیر اضافه شد.")
         return
 
+    # حذف مدیر
     if state == "remove_admin" and is_owner(uid):
-        removed = db.remove_admin(text)
+        result = db.remove_admin(text)
         states.pop(uid, None)
+
         await reply(
             update,
-            "✅ دسترسی حذف شد." if removed else "این مدیر پیدا نشد."
+            "✅ مدیر حذف شد." if result else "مدیر پیدا نشد."
         )
         return
 
+    # ثبت مقصد اجباری
     if state == "add_required" and is_owner(uid):
+
         parts = text.split("|", 2)
 
         if len(parts) < 2:
             await reply(
                 update,
-                "فرمت:\nشناسه مقصد | عنوان | لینک عضویت"
+                "فرمت صحیح:\nشناسه | عنوان | لینک"
             )
             return
 
@@ -270,31 +259,38 @@ async def handle_private(update):
         title = parts[1].strip()
         link = parts[2].strip() if len(parts) > 2 else ""
 
+        if not chat_id or not title:
+            await reply(update, "اطلاعات مقصد ناقص است.")
+            return
+
         db.add_required_chat(chat_id, title, link)
         states.pop(uid, None)
 
-        await reply(update, "✅ مقصد عضویت اجباری ثبت شد.")
+        await reply(update, "✅ مقصد ثبت شد.")
         return
 
+    # حذف مقصد اجباری
     if state == "remove_required" and is_owner(uid):
         db.remove_required_chat(text)
         states.pop(uid, None)
         await reply(update, "درخواست حذف انجام شد.")
         return
 
+    # ارسال همگانی
     if state == "broadcast" and is_owner(uid):
         states[uid] = "broadcast_confirm"
         states["broadcast_text"] = text
 
         await reply(
             update,
-            f"پیام برای {len(db.groups())} گروه آماده است.\n"
-            "برای ارسال بنویس: تأیید\n"
+            "پیام آماده ارسال است.\n"
+            "برای تأیید بنویس: تأیید\n"
             "برای لغو بنویس: لغو"
         )
         return
 
     if state == "broadcast_confirm" and is_owner(uid):
+
         if text == "تأیید":
             payload = states.pop("broadcast_text", "")
             states.pop(uid, None)
@@ -303,20 +299,17 @@ async def handle_private(update):
 
             await reply(
                 update,
-                f"📢 ارسال تمام شد.\nموفق: {ok}\nناموفق: {fail}"
+                f"📢 پایان ارسال\nموفق: {ok}\nناموفق: {fail}"
             )
         else:
-            await reply(update, "برای ادامه «تأیید» یا «لغو» بفرست.")
+            await reply(update, "برای ادامه تأیید یا لغو بفرست.")
+
         return
 
-    # فقط مالک و مدیران تأییدشده
-    if not is_manager(uid):
-        await reply(update, "برای راهنما /help را ارسال کن.")
-        return
-
+    # تنظیمات ضدلینک
     if text == "ضدلینک روشن":
         db.set("anti_link", "on")
-        await reply(update, "ضدلینک فعال شد.")
+        await reply(update, "ضدلینک روشن شد.")
         return
 
     if text == "ضدلینک خاموش":
@@ -324,9 +317,10 @@ async def handle_private(update):
         await reply(update, "ضدلینک خاموش شد.")
         return
 
+    # تنظیمات ضداسپم
     if text == "ضداسپم روشن":
         db.set("anti_spam", "on")
-        await reply(update, "ضداسپم فعال شد.")
+        await reply(update, "ضداسپم روشن شد.")
         return
 
     if text == "ضداسپم خاموش":
@@ -334,9 +328,9 @@ async def handle_private(update):
         await reply(update, "ضداسپم خاموش شد.")
         return
 
-    # تنظیمات مخصوص مالک
+    # تنظیمات اختصاصی مالک
     if not is_owner(uid):
-        await reply(update, "⛔ این عملیات فقط در اختیار مالک است.")
+        await reply(update, "⛔ این گزینه مخصوص مالک است.")
         return
 
     if text == "روشن کردن":
@@ -361,16 +355,17 @@ async def handle_private(update):
 
     if text == "فهرست مدیران":
         admins = db.admin_list()
-        listing = "\n".join(
+
+        result = "\n".join(
             row["user_id"] for row in admins
         ) or "مدیری ثبت نشده است."
 
-        await reply(update, "👥 مدیران:\n" + listing)
+        await reply(update, "👥 مدیران:\n" + result)
         return
 
     if text == "افزودن مدیر":
         states[uid] = "add_admin"
-        await reply(update, "شناسه روبیکای مدیر را بفرست.")
+        await reply(update, "شناسه مدیر را بفرست.")
         return
 
     if text == "حذف مدیر":
@@ -382,7 +377,6 @@ async def handle_private(update):
         states[uid] = "add_required"
         await reply(
             update,
-            "اطلاعات مقصد را با این فرمت بفرست:\n"
             "شناسه مقصد | عنوان | لینک عضویت"
         )
         return
@@ -393,7 +387,7 @@ async def handle_private(update):
         result = "\n".join(
             f'{r["chat_id"]} | {r["title"]} | {r["link"]}'
             for r in items
-        ) or "هیچ مقصدی ثبت نشده است."
+        ) or "مقصدی ثبت نشده است."
 
         await reply(update, result)
         return
@@ -405,7 +399,7 @@ async def handle_private(update):
 
     if text == "ارسال همگانی":
         states[uid] = "broadcast"
-        await reply(update, "متن پیام را ارسال کن.")
+        await reply(update, "متن پیام را بفرست.")
         return
 
     if text == "سخنگو خاموش":
@@ -423,16 +417,17 @@ async def handle_private(update):
         await reply(update, "سخنگوی پرحرف فعال شد.")
         return
 
-    if text in ("پنل", "منو"):
+    if text in ("پنل", "منو", "/admin"):
         await show_owner(update)
         return
 
     await reply(update, "گزینه شناخته نشد.\n\n" + OWNER_MENU)
 
 
-# ---------------- GROUP HANDLER ----------------
+# =============== GROUP MESSAGES ===============
 
 async def handle_group(update):
+
     msg = update.new_message
 
     if not msg:
@@ -447,27 +442,33 @@ async def handle_group(update):
 
     db.add_group(chat_id)
 
+    if uid:
+        db.add_user(uid)
+
     if db.get("bot_status", "on") != "on":
         return
 
     privileged = bool(uid and is_manager(uid))
 
-    if uid:
-        db.add_user(uid)
-
-    # فرمان‌های گروهی
     if text == "/id":
-        await reply(update, f"شناسه کاربر:\n{uid}\nشناسه گروه:\n{chat_id}")
+        await reply(
+            update,
+            f"شناسه کاربر: {uid}\nشناسه گروه: {chat_id}"
+        )
         return
 
     if text == "/rules":
-        rules = db.group_get(chat_id, "rules", "قوانین هنوز تنظیم نشده‌اند.")
-        await reply(update, "📜 قوانین گروه:\n" + rules)
+        rules = db.group_get(
+            chat_id,
+            "rules",
+            "قوانین هنوز تنظیم نشده‌اند."
+        )
+        await reply(update, "📜 قوانین:\n" + rules)
         return
 
     if text.startswith("/setrules ") and privileged:
         db.group_set(chat_id, "rules", text[10:].strip())
-        await reply(update, "قوانین گروه ذخیره شد.")
+        await reply(update, "قوانین ذخیره شد.")
         return
 
     if text.startswith("/warn ") and privileged:
@@ -476,22 +477,23 @@ async def handle_group(update):
 
         await reply(
             update,
-            f"⚠️ اخطار برای {target}\nتعداد اخطار: {amount}"
+            f"⚠️ اخطار برای {target}\nتعداد: {amount}"
         )
 
         if amount >= 3:
             try:
                 await bot.ban_chat_member(chat_id, target)
-                await reply(update, "عضو پس از سه اخطار مسدود شد.")
+                await reply(update, "عضو مسدود شد.")
             except Exception as exc:
                 print("BAN ERROR:", repr(exc))
-                await reply(update, "اخطار ثبت شد اما مسدودسازی ناموفق بود.")
+                await reply(update, "مسدودسازی ناموفق بود.")
+
         return
 
     if text.startswith("/clearwarn ") and privileged:
         target = text.split(maxsplit=1)[1].strip()
         db.clear_warnings(chat_id, target)
-        await reply(update, "اخطارهای کاربر پاک شد.")
+        await reply(update, "اخطارها پاک شدند.")
         return
 
     if text.startswith("/ban ") and privileged:
@@ -502,7 +504,8 @@ async def handle_group(update):
             await reply(update, "کاربر مسدود شد.")
         except Exception as exc:
             print("BAN ERROR:", repr(exc))
-            await reply(update, "مسدودسازی انجام نشد.")
+            await reply(update, "مسدودسازی ناموفق بود.")
+
         return
 
     if text.startswith("/unban ") and privileged:
@@ -510,10 +513,11 @@ async def handle_group(update):
 
         try:
             await bot.unban_chat_member(chat_id, target)
-            await reply(update, "مسدودیت کاربر برداشته شد.")
+            await reply(update, "مسدودیت برداشته شد.")
         except Exception as exc:
             print("UNBAN ERROR:", repr(exc))
-            await reply(update, "رفع مسدودیت انجام نشد.")
+            await reply(update, "رفع مسدودیت ناموفق بود.")
+
         return
 
     if text.startswith("/promote ") and privileged:
@@ -521,15 +525,16 @@ async def handle_group(update):
 
         try:
             await bot.promote_chat_member(chat_id, target)
-            await reply(update, "درخواست ارتقای کاربر به مدیریت ارسال شد.")
+            await reply(update, "درخواست ارتقا ارسال شد.")
         except Exception as exc:
             print("PROMOTE ERROR:", repr(exc))
-            await reply(update, "ارتقای کاربر انجام نشد.")
+            await reply(update, "ارتقا ناموفق بود.")
+
         return
 
     if text == "/welcome_on" and privileged:
         db.group_set(chat_id, "welcome", "on")
-        await reply(update, "خوشامدگویی فعال شد.")
+        await reply(update, "خوشامدگویی روشن شد.")
         return
 
     if text == "/welcome_off" and privileged:
@@ -539,7 +544,7 @@ async def handle_group(update):
 
     if text.startswith("/setwelcome ") and privileged:
         db.set_welcome(chat_id, text[12:].strip())
-        await reply(update, "متن خوشامدگویی ذخیره شد.")
+        await reply(update, "پیام خوشامدگویی ذخیره شد.")
         return
 
     if text.startswith("/addword ") and privileged:
@@ -557,22 +562,28 @@ async def handle_group(update):
     if text == "/groupstats" and privileged:
         try:
             count = await bot.get_chat_member_count(chat_id)
-            await reply(update, f"📊 تعداد اعضای گروه: {count}")
+            await reply(update, f"📊 تعداد اعضا: {count}")
         except Exception as exc:
             print("STATS ERROR:", repr(exc))
-            await reply(update, "دریافت آمار اعضا ناموفق بود.")
+            await reply(update, "دریافت آمار ناموفق بود.")
+
         return
 
     if not text:
         return
 
-    # مدیران از فیلترهای نظارتی مستثنا هستند.
+    # نظارت بر پیام‌های اعضا
     if not privileged:
-        if db.get("anti_link", "off") == "on" and URL_RE.search(text):
+
+        if (
+            db.get("anti_link", "off") == "on"
+            and URL_RE.search(text)
+        ):
             await delete_message(update)
             return
 
         if db.get("anti_spam", "off") == "on":
+
             now = time.time()
             key = (chat_id, uid)
             bucket = message_times[key]
@@ -597,6 +608,7 @@ async def handle_group(update):
     mode = db.get("speaker", "off")
 
     if mode != "off" and not privileged:
+
         answer = None
 
         if "سلام" in text:
@@ -610,12 +622,12 @@ async def handle_group(update):
             now = time.time()
             cooldown = 30 if mode == "low" else 8
 
-            if now - speaker_times.get(chat_id, 0) >= cooldown:
+            if now - speaker_times[chat_id] >= cooldown:
                 await reply(update, answer)
                 speaker_times[chat_id] = now
 
 
-# ---------------- EVENT HANDLERS ----------------
+# =============== HANDLERS ===============
 
 @bot.on_update(filters.private)
 async def private_handler(client, update):
@@ -623,7 +635,7 @@ async def private_handler(client, update):
         await handle_private(update)
     except Exception as exc:
         print("PRIVATE ERROR:", repr(exc))
-        await reply(update, "خطای داخلی رخ داد. گزارش در سرور ثبت شد.")
+        await reply(update, "خطای داخلی رخ داد.")
 
 
 @bot.on_update(filters.group)
@@ -634,14 +646,10 @@ async def group_handler(client, update):
         print("GROUP ERROR:", repr(exc))
 
 
-@bot.on_start()
-async def startup(client):
-    print("================================")
-    print("BOTIX GARD STARTED")
-    print("Database:", db.path)
-    print("Owner:", OWNER_ID)
-    print("================================")
-
+# =============== START ===============
 
 if __name__ == "__main__":
+    print("BOTIX GARD is starting...")
+    print("Owner:", OWNER_ID)
+    print("Database:", db.path)
     bot.run()
